@@ -20,6 +20,8 @@ import {
   SlidersHorizontal,
   LibraryBig,
   FileSpreadsheet,
+  Plus,
+  ListPlus,
   ArrowRight,
   Upload,
   X,
@@ -58,8 +60,18 @@ import {
   type TermPlan,
 } from '../lib/academics';
 import { AnnualPlan } from '../components/annual-plan';
+import {
+  PersonalCourses,
+  type CourseEditor,
+} from '../components/personal-courses';
+import {
+  courseTypes,
+  days as DAYS,
+  levels,
+  readPersonal,
+} from '../lib/personal-courses';
 const profileKey = 'ucas-planner-year-2026-27';
-const DAYS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
 const PERIODS = [
   ['1', '08:30–09:15'],
   ['2', '09:20–10:05'],
@@ -75,19 +87,7 @@ const PERIODS = [
   ['12', '20:15–21:00'],
   ['13', '21:05–21:50'],
 ];
-const COURSE_TYPES = [
-  '全部',
-  '学科核心课',
-  '专业核心课',
-  '专业课',
-  '公共必修课',
-  '公共选修课',
-  '研讨课',
-  '实践课',
-  '实验课',
-  '科学前沿讲座',
-];
-
+const COURSE_TYPES = ['全部', ...courseTypes];
 const PAGE_SIZE = 80;
 const STUDENT_TYPES: StudentType[] = [
   '硕士研究生',
@@ -155,7 +155,7 @@ const sections = [
 ] as const;
 type Section = (typeof sections)[number]['id'];
 
-function parsePlan(raw: string, term: Term) {
+function parsePlan(raw: string, term: Term, fallbackPersonal: Course[] = []) {
   const data = JSON.parse(raw);
   if (
     !data ||
@@ -165,6 +165,7 @@ function parsePlan(raw: string, term: Term) {
     throw new Error('方案格式有误');
   if ((data.term ?? (data.storageVersion === 2 ? '' : 'fall2026')) !== term)
     throw new Error('备份学期不符，请先切换学期。旧版备份属于 2026 秋季。');
+  const personal = readPersonal(data.personal ?? fallbackPersonal, term);
   const plan: Course[] = data.plan.map((c: Course) => {
     if (
       !c ||
@@ -205,6 +206,8 @@ function parsePlan(raw: string, term: Term) {
       : '未选择';
   return {
     plan,
+    hasPersonal: Array.isArray(data.personal),
+    personal,
     degreeCodes: new Set<string>(data.degreeCodes ?? []),
     englishPlan: { masters: mode('masters'), doctoral: mode('doctoral') },
     studentType: (STUDENT_TYPES.includes(data.studentType)
@@ -284,7 +287,18 @@ function Planner({
   const [level, setLevel] = useState('');
   const [onlyMatched, setOnlyMatched] = useState(false);
 
-  const [catalog, setCatalog] = useState<Course[]>([]);
+  const [baseCatalog, setBaseCatalog] = useState<Course[]>([]);
+  const [personal, setPersonal] = useState<Course[]>([]);
+  const [editor, setEditor] = useState<CourseEditor | null>(null);
+  const [onlyPersonal, setOnlyPersonal] = useState(false);
+  const personalIDs = useMemo(
+    () => new Set(personal.map((c) => c.id)),
+    [personal],
+  );
+  const catalog = useMemo(
+    () => [...personal, ...baseCatalog],
+    [personal, baseCatalog],
+  );
   const [plan, setPlan] = useState<Course[]>([]);
   const [degreeCodes, setDegreeCodes] = useState<Set<string>>(new Set());
   const [scheduleView, setScheduleView] = useState<'agenda' | 'grid' | null>(
@@ -311,8 +325,12 @@ function Planner({
   const [ready, setReady] = useState(false);
   const [planDirty, setPlanDirty] = useState(false);
 
-  function applyPlan(data: ReturnType<typeof parsePlan>, courses: Course[]) {
-    const updated = reconcile(data.plan, courses);
+  function applyPlan(
+    data: Omit<ReturnType<typeof parsePlan>, 'hasPersonal'>,
+    courses: Course[],
+  ) {
+    setPersonal(data.personal);
+    const updated = reconcile(data.plan, [...data.personal, ...courses]);
     setPlan(updated.plan);
     setDegreeCodes(
       new Set(
@@ -349,7 +367,7 @@ function Planner({
         setLoadError('课程库读取失败，请导入 Excel 或重新加载内置库。');
       }
       if (cancelled) return;
-      setCatalog(courses);
+      setBaseCatalog(courses);
       let peer: ReturnType<typeof parsePlan> | undefined;
       try {
         const raw = localStorage.getItem(terms[otherTerm].storage);
@@ -421,6 +439,7 @@ function Planner({
   const snapshot = useMemo(
     () => ({
       storageVersion: 2,
+      personal,
       term,
       plan,
       degreeCodes: [...degreeCodes],
@@ -428,7 +447,15 @@ function Planner({
       studentType,
       selectedDiscipline,
     }),
-    [term, degreeCodes, englishPlan, plan, studentType, selectedDiscipline],
+    [
+      term,
+      degreeCodes,
+      englishPlan,
+      plan,
+      personal,
+      studentType,
+      selectedDiscipline,
+    ],
   );
   useEffect(() => {
     if (!ready || !planDirty || storageError) return;
@@ -559,6 +586,7 @@ function Planner({
     const selectedCatalogPeriod = catalogPeriod ? Number(catalogPeriod) : null;
     const candidates = catalog.filter((course) => {
       if (
+        (onlyPersonal && !personalIDs.has(course.id)) ||
         (academy && course.academy !== academy) ||
         (level &&
           courseLevelForDiscipline(course, selectedDiscipline) !== level) ||
@@ -623,6 +651,8 @@ function Planner({
     catalogWeek,
     catalog,
     onlyNonClosed,
+    onlyPersonal,
+    personalIDs,
     onlyAvailable,
     findConflicts,
     selectedCodes,
@@ -668,6 +698,62 @@ function Planner({
     setMessage(`已加入：${course.name}`);
   }
 
+  function savePersonal(items: Course[], enroll: boolean) {
+    const edited = editor && typeof editor === 'object' ? editor : null;
+    const old = edited && plan.find((c) => c.id === edited.id);
+    const updated = edited
+      ? personal.map((c) => (c.id === edited.id ? items[0] : c))
+      : [...items, ...personal];
+    setPersonal(updated);
+    if (old) {
+      setPlan(
+        plan.flatMap((c) => (c.id === old.id ? (enroll ? items : []) : [c])),
+      );
+    } else if (enroll) {
+      setPlan([...plan, ...items]);
+    }
+    const marks = new Set(degreeCodes);
+    for (const c of items) {
+      if (!enroll || !isCoreOrProfessionalCourse(c, selectedDiscipline))
+        marks.delete(c.id);
+      else if (!old || !isCoreOrProfessionalCourse(old, selectedDiscipline))
+        marks.add(c.id);
+    }
+    setDegreeCodes(marks);
+    if (enroll && !plan.length) {
+      const latest = lastWeek(items, weekCount);
+      const first = Array.from({ length: latest }, (_, i) => i + 1).find((w) =>
+        items.some((c) => hasWeek(c, w)),
+      );
+      if (first) setWeek(first);
+    }
+    setPlanDirty(true);
+    setEditor(null);
+    if (!edited || section === 'catalog') {
+      clearFilters();
+      if (onlyPersonal) setOnlyPersonal(true);
+      document.getElementById('results')?.scrollTo(0, 0);
+    }
+    setMessage(
+      edited
+        ? '课程已更新'
+        : `已追加 ${items.length} 门自定义课程${enroll ? '并加入已选方案' : '，可在目录中选课'}。`,
+    );
+  }
+
+  function deletePersonal(course: Course) {
+    if (
+      !window.confirm(
+        `删除自定义课程「${course.name}」？${selectedCodes.has(course.id) ? '这门课也会从本学期已选方案移除。' : ''}`,
+      )
+    )
+      return;
+    setPersonal(personal.filter((c) => c.id !== course.id));
+    removeCourse(course.id);
+    if (personal.length === 1) clearFilters();
+    setMessage('已删除自定义课程。');
+  }
+
   function removeCourse(code: string) {
     setPlan((current) => current.filter((course) => course.id !== code));
     setDegreeCodes((current) => {
@@ -698,6 +784,7 @@ function Planner({
 
   function clearFilters() {
     setSearch('');
+    setOnlyPersonal(false);
     setTeacherSearch('');
     setAcademy('');
     setLevel('');
@@ -750,14 +837,15 @@ function Planner({
     if (!file) return;
     setBusy(true);
     try {
-      const data = parsePlan(await file.text(), term);
+      const data = parsePlan(await file.text(), term, personal);
+      const { hasPersonal } = data;
       if (
         !window.confirm(
-          `用备份中的 ${data.plan.length} 门课程替换 ${config.label} 方案？身份和学科会应用于两个学期。`,
+          `用备份中的 ${data.plan.length} 门课程替换 ${config.label} 方案？${hasPersonal ? '本学期自定义课程也会替换为备份中的 ' + data.personal.length + ' 门。' : '将保留本学期自定义课程。'}身份和学科会应用于两个学期。`,
         )
       )
         return;
-      applyPlan(data, catalog);
+      applyPlan(data, baseCatalog);
       setPlanDirty(true);
       clearFilters();
       setMessage('已恢复本学期方案。');
@@ -790,16 +878,16 @@ function Planner({
         courses = rows.map(forTerm(term));
         payload = JSON.stringify({ name: file.name, rows });
       } else courses = await builtIn(term);
-      const missing = reconcile(plan, courses).stale.length;
+      const missing = reconcile(plan, [...personal, ...courses]).stale.length;
       if (
         !window.confirm(
-          `将 ${config.label} 课程库更新为${file ? '导入的' : '内置的'} ${courses.length} 个教学班？\n匹配班级的排课将同步更新。${missing ? `有 ${missing} 门未匹配，将保留原记录并标注。` : ''}`,
+          `将 ${config.label} 课程库更新为${file ? '导入的' : '内置的'} ${courses.length} 个教学班？\n自定义课程会保留。匹配班级的排课将同步更新。${missing ? `有 ${missing} 门未匹配，将保留原记录并标注。` : ''}`,
         )
       )
         return;
       if (file) localStorage.setItem(catalogKey, payload);
       else localStorage.removeItem(catalogKey);
-      setCatalog(courses);
+      setBaseCatalog(courses);
       setCustomSource(file?.name ?? '');
       setLoadError('');
       applyPlan({ ...snapshot, degreeCodes }, courses);
@@ -976,6 +1064,19 @@ function Planner({
         <div className="wrap empty-state">正在读取{config.label}课表…</div>
       ) : (
         <div inert={busy}>
+          {editor && (
+            <PersonalCourses
+              mode={editor}
+              term={term}
+              existing={[...catalog, ...plan]}
+              disciplines={disciplineOptions}
+              selected={
+                typeof editor === 'object' && selectedCodes.has(editor.id)
+              }
+              onSave={savePersonal}
+              close={() => setEditor(null)}
+            />
+          )}
           {section === 'settings' && (
             <>
               <section className="settings-panel wrap panel">
@@ -1163,7 +1264,7 @@ function Planner({
               <section className="wrap panel rules-panel">
                 <h2>本学期方案备份</h2>
                 <p className="guide">
-                  备份包含本学期已选课程、学位课标记和个人设置。旧版本备份请在
+                  备份包含本学期已选课、所有自定义课程、学位课标记和个人设置。旧版本备份请在
                   2026 秋季恢复。
                 </p>
                 {backupActions}
@@ -1334,6 +1435,14 @@ function Planner({
                           <div className="selected-main">
                             <div className="selected-title">
                               <h3>{course.name}</h3>
+                              {personalIDs.has(course.id) && (
+                                <button
+                                  className="text-button"
+                                  onClick={() => setEditor(course)}
+                                >
+                                  编辑自定义课
+                                </button>
+                              )}
                               <span className="credit-badge">
                                 {course.credit} 学分
                               </span>
@@ -1349,8 +1458,9 @@ function Planner({
                               </b>
                             )}
                             <p className="course-meta">
-                              {course.code} · {courseCampus(course)} ·{' '}
-                              {course.teacher} ·{' '}
+                              {course.code} ·{' '}
+                              {courseCampus(course) || '校区待定'} ·{' '}
+                              {course.teacher || '教师待定'} ·{' '}
                               {courseTypeForDiscipline(
                                 course,
                                 selectedDiscipline,
@@ -1731,12 +1841,31 @@ function Planner({
                     {customSource || '内置课表'} · 共{' '}
                     {catalog.length.toLocaleString('zh-CN')} 个教学班 · 第 1–
                     {weekCount} 周
+                    {personal.length > 0 &&
+                      ` · 含 ${personal.length} 门自定义课`}
                   </p>
                 </div>
                 <div className="data-actions">
-                  <label className="quiet-button file-label">
+                  <button
+                    className="quiet-button personal-primary"
+                    onClick={() => setEditor('manual')}
+                  >
+                    <Plus size={16} />
+                    添加课程
+                  </button>
+                  <button
+                    className="quiet-button"
+                    onClick={() => setEditor('batch')}
+                  >
+                    <ListPlus size={16} />
+                    批量追加
+                  </button>
+                  <label
+                    className="quiet-button file-label"
+                    title="用国科大 Excel 课表更新本学期基础课程库，保留自定义课程"
+                  >
                     <FileSpreadsheet size={16} />
-                    导入 Excel
+                    更新整学期课表
                     <input
                       aria-label="导入 Excel"
                       type="file"
@@ -1891,7 +2020,7 @@ function Planner({
                     }}
                   >
                     <option value="">全部培养层次</option>
-                    {['硕士课程', '硕博通用课程', '博士课程'].map((l) => (
+                    {levels.map((l) => (
                       <option key={l}>{l}</option>
                     ))}
                   </select>
@@ -1923,11 +2052,33 @@ function Planner({
                     课程类型
                   </span>
                   <div className="type-buttons">
+                    {personal.length > 0 && (
+                      <button
+                        aria-pressed={onlyPersonal}
+                        className={
+                          onlyPersonal
+                            ? 'active personal-filter'
+                            : 'personal-filter'
+                        }
+                        onClick={() => {
+                          clearFilters();
+                          setOnlyPersonal(!onlyPersonal);
+                        }}
+                      >
+                        自定义 ({personal.length})
+                      </button>
+                    )}
                     {COURSE_TYPES.map((type) => (
                       <button
                         key={type}
-                        className={activeType === type ? 'active' : ''}
+                        className={
+                          activeType === type &&
+                          !(onlyPersonal && type === '全部')
+                            ? 'active'
+                            : ''
+                        }
                         onClick={() => {
+                          if (type === '全部') setOnlyPersonal(false);
                           setActiveType(type);
                           setCatalogPage(1);
                         }}
@@ -2027,9 +2178,28 @@ function Planner({
                           <td>
                             <b>{course.name}</b>
                             <small>
-                              {course.code} · {courseCampus(course)}
+                              {course.code}{' '}
+                              {courseCampus(course) &&
+                                '· ' + courseCampus(course)}
                             </small>
                             <small>{course.academy}</small>
+                            {personalIDs.has(course.id) && (
+                              <div className="personal-actions">
+                                <span>自定义</span>
+                                <button
+                                  className="text-button"
+                                  onClick={() => setEditor(course)}
+                                >
+                                  编辑
+                                </button>
+                                <button
+                                  className="text-button"
+                                  onClick={() => deletePersonal(course)}
+                                >
+                                  删除
+                                </button>
+                              </div>
+                            )}
                             {hit && (
                               <button
                                 className="collision"

@@ -1,6 +1,6 @@
 {
   "name": "ucas-graduate-course-planner",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": false,
   "engines": {
     "node": ">=22.13.0"
