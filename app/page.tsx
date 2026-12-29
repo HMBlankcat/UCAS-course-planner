@@ -2,11 +2,9 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   BookOpenCheck,
   CalendarDays,
   Check,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -40,6 +38,7 @@ import {
   lastWeek,
   reconcile,
 } from '../lib/planner';
+import { publicSubjects } from '../lib/public-degree';
 import { parseCatalog } from '../lib/import-catalog';
 
 import {
@@ -91,9 +90,19 @@ const COURSE_TYPES = ['全部', ...courseTypes];
 const PAGE_SIZE = 80;
 const STUDENT_TYPES: StudentType[] = [
   '硕士研究生',
+  '工程硕士',
+  '其他专业学位硕士',
+  '工程硕博连读/直博生',
   '直博研究生',
+  '硕博连读研究生',
   '普通招考博士研究生',
 ];
+function savedStudentType(value: unknown): StudentType {
+  if (typeof value === 'string' && value.startsWith('专业硕士（'))
+    return '其他专业学位硕士';
+  return STUDENT_TYPES.find((type) => type === value) ?? '未选择';
+}
+
 const CAMPUSES = ['全部校区', '雁栖湖', '玉泉路', '中关村'];
 const CAMPUS_BY_CODE_LETTER: Record<string, string> = {
   H: '雁栖湖',
@@ -210,9 +219,7 @@ function parsePlan(raw: string, term: Term, fallbackPersonal: Course[] = []) {
     personal,
     degreeCodes: new Set<string>(data.degreeCodes ?? []),
     englishPlan: { masters: mode('masters'), doctoral: mode('doctoral') },
-    studentType: (STUDENT_TYPES.includes(data.studentType)
-      ? data.studentType
-      : '未选择') as StudentType,
+    studentType: savedStudentType(data.studentType),
     selectedDiscipline:
       typeof data.selectedDiscipline === 'string'
         ? data.selectedDiscipline
@@ -276,7 +283,7 @@ function Planner({
   const otherTerm: Term = term === 'fall2026' ? 'spring2027' : 'fall2026';
   const [other, setOther] = useState<TermPlan>(emptyTerm);
   const [otherError, setOtherError] = useState('');
-  const [target, setTarget] = useState('38');
+  const [target, setTarget] = useState<string | null>(null);
   const [average, setAverage] = useState(2);
   const catalogKey = config.storage + '-catalog';
   const [customSource, setCustomSource] = useState('');
@@ -390,14 +397,15 @@ function Planner({
       try {
         const profile = JSON.parse(localStorage.getItem(profileKey) ?? 'null');
         if (profile) {
-          if (
-            STUDENT_TYPES.includes(profile.studentType) ||
-            profile.studentType === '未选择'
-          )
-            setStudentType(profile.studentType);
+          if (typeof profile.studentType === 'string')
+            setStudentType(savedStudentType(profile.studentType));
           if (typeof profile.selectedDiscipline === 'string')
             setSelectedDiscipline(profile.selectedDiscipline);
-          if (Number(profile.target) > 0 && Number(profile.target) <= 999)
+          if (
+            (profile.targetCustom || Number(profile.target) !== 38) &&
+            Number(profile.target) > 0 &&
+            Number(profile.target) <= 999
+          )
             setTarget(String(profile.target));
           if ([0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4].includes(profile.average))
             setAverage(profile.average);
@@ -467,6 +475,7 @@ function Planner({
           studentType: snapshot.studentType,
           selectedDiscipline: snapshot.selectedDiscipline,
           target,
+          targetCustom: target !== null,
           average,
         }),
       );
@@ -500,7 +509,7 @@ function Planner({
   );
   const selectedCodes = useMemo(() => new Set(plan.map((c) => c.id)), [plan]);
   const isRegularDoctor = studentType === '普通招考博士研究生';
-  const showTermTarget = !isRegularDoctor && studentType !== '未选择';
+  const showTermTarget = studentType !== '未选择';
   const year = useMemo(() => {
     const current = { plan, degreeCodes, englishPlan };
     const plans =
@@ -517,17 +526,18 @@ function Planner({
     studentType,
     selectedDiscipline,
   ]);
-  const {
-    eligible: eligiblePlan,
-    total: termCredits,
-    elective: publicElectiveCredits,
-  } = year[term];
+  const { eligible: eligiblePlan, termCredits } = year[term];
   const {
     degreeCredits,
     degreeTarget,
+    professionalCredits,
+    professionalTarget,
+    electiveCredits: publicElectiveCredits,
     coreCount,
     professionalCount,
-    doctoralCount,
+    rules,
+    structureDone: degreeStructureDone,
+    structureText: degreeStructureCurrent,
   } = year;
   const closedCourses = plan.filter((c) => c.exam.includes('闭卷'));
   const findConflicts = useMemo(() => timeIndex(plan), [plan]);
@@ -559,26 +569,12 @@ function Planner({
 
   const degreeCreditDone =
     studentType !== '未选择' &&
-    Boolean(selectedDiscipline) &&
-    degreeCredits >= degreeTarget;
-  const hasDoctoralCommonOrExclusive = doctoralCount > 0;
-  const degreeStructureDone =
-    studentType !== '未选择' &&
-    Boolean(selectedDiscipline) &&
-    (isRegularDoctor
-      ? hasDoctoralCommonOrExclusive
-      : coreCount >= 2 && professionalCount >= 2);
+    year.publicGap === 0 &&
+    professionalCredits >= professionalTarget;
   const degreeCreditCurrent =
-    studentType === '未选择' || !selectedDiscipline
-      ? '待设置身份与一级学科'
+    studentType === '未选择'
+      ? '待设置身份'
       : `${degreeCredits.toFixed(1)} / ${degreeTarget} 分`;
-  const degreeStructureCurrent =
-    studentType === '未选择' || !selectedDiscipline
-      ? '待设置身份与一级学科'
-      : isRegularDoctor
-        ? `${degreeCredits.toFixed(1)} / 4 分 · 硕博通用/博士专属课程 ${doctoralCount}/1`
-        : `核心 ${coreCount}/2 · 专业 ${professionalCount}/2`;
-
   const { filteredCatalog, approximate } = useMemo(() => {
     const needle = search.trim().toLowerCase();
     const teacherNeedle = teacherSearch.trim().toLowerCase();
@@ -599,7 +595,9 @@ function Planner({
         !teacherNeedle || course.teacher.toLowerCase().includes(teacherNeedle);
       const matchesType =
         activeType === '全部' ||
-        courseTypeForDiscipline(course, selectedDiscipline) === activeType;
+        (activeType === '公共学位课'
+          ? course.type === '公共学位课' || publicSubjects(course).length > 0
+          : courseTypeForDiscipline(course, selectedDiscipline) === activeType);
       const matchesExam = !onlyNonClosed || !course.exam.includes('闭卷');
       const matchesCampus =
         campusFilter === '全部校区' || courseCampus(course) === campusFilter;
@@ -841,10 +839,11 @@ function Planner({
       const { hasPersonal } = data;
       if (
         !window.confirm(
-          `用备份中的 ${data.plan.length} 门课程替换 ${config.label} 方案？${hasPersonal ? '本学期自定义课程也会替换为备份中的 ' + data.personal.length + ' 门。' : '将保留本学期自定义课程。'}身份和学科会应用于两个学期。`,
+          `用备份中的 ${data.plan.length} 门课程替换 ${config.label} 方案？${hasPersonal ? '本学期自定义课程也会替换为备份中的 ' + data.personal.length + ' 门。' : '将保留本学期自定义课程。'}身份、学科和专业课结构设置会应用于两个学期。`,
         )
       )
         return;
+      if (data.studentType !== studentType) setTarget(null);
       applyPlan(data, baseCatalog);
       setPlanDirty(true);
       clearFilters();
@@ -914,32 +913,28 @@ function Planner({
     label: string;
     code: string;
     options: EnglishMode[];
-  }> =
-    studentType === '硕士研究生'
+  }> = [
+    ...(isRegularDoctor || rules.combined
       ? [
           {
-            key: 'masters',
-            label: '硕士英语',
-            code: '英语A',
-            options: ['MOOC', '免修', '线下课', '未选择'],
+            key: 'doctoral' as const,
+            label: '博士英语',
+            code: '英语B',
+            options: ['免修', '线下课', '未选择'] as EnglishMode[],
           },
         ]
-      : studentType === '直博研究生' || studentType === '普通招考博士研究生'
-        ? [
-            {
-              key: 'doctoral',
-              label: '博士英语',
-              code: '英语B',
-              options: ['免修', '线下课', '未选择'],
-            },
-            {
-              key: 'masters',
-              label: '硕士英语',
-              code: '英语A',
-              options: ['MOOC', '免修', '线下课', '未选择'],
-            },
-          ]
-        : [];
+      : []),
+    ...(!isRegularDoctor && studentType !== '未选择'
+      ? [
+          {
+            key: 'masters' as const,
+            label: '硕士英语',
+            code: '英语A',
+            options: ['MOOC', '免修', '线下课', '未选择'] as EnglishMode[],
+          },
+        ]
+      : []),
+  ];
 
   function turnPage(page: number) {
     setCatalogPage(page);
@@ -1094,19 +1089,22 @@ function Planner({
                       value={studentType}
                       onChange={(event) => {
                         setStudentType(event.target.value as StudentType);
+                        setTarget(null);
                         setPlanDirty(true);
                       }}
                     >
                       <option value="未选择">请选择身份</option>
                       {STUDENT_TYPES.map((type) => (
                         <option key={type} value={type}>
-                          {type}
+                          {type === '硕士研究生'
+                            ? '硕士研究生（学术型）'
+                            : type}
                         </option>
                       ))}
                     </select>
                   </label>
                   <label className="select-field">
-                    <span>本人一级学科</span>
+                    <span>一级学科 / 专业领域</span>
                     <select
                       value={selectedDiscipline}
                       onChange={(event) => {
@@ -1116,7 +1114,7 @@ function Planner({
                         setPlanDirty(true);
                       }}
                     >
-                      <option value="">请选择一级学科</option>
+                      <option value="">请选择学科或领域</option>
                       {disciplineOptions.map((discipline) => (
                         <option key={discipline} value={discipline}>
                           {discipline}
@@ -1125,8 +1123,31 @@ function Planner({
                     </select>
                   </label>
                 </div>
+                {studentType !== '未选择' && (
+                  <div className="scheme-guide">
+                    <b>
+                      默认规划目标 {rules.total} 分　·　公共学位课{' '}
+                      {year.publicTarget} 分　·　 专业学位课 ≥{' '}
+                      {rules.professional} 分　·　
+                      {rules.elective
+                        ? '公共选修 ≥ 2 分'
+                        : '公共选修无最低要求'}
+                    </b>
+                    <p>
+                      {rules.note}。 研讨课、实验课、实践课只计专业选修。
+                      {rules.regular &&
+                        '9 分由公共 5 分和专业最低 4 分相加，课程总要求请按培养方案调整。'}
+                      {rules.engineering &&
+                        '另需工程伦理（慕课）1 分，属公共必修非学位课。'}
+                      {studentType === '工程硕士' && '专业选修至少 2 分。'}
+                      {studentType === '其他专业学位硕士' &&
+                        '工程伦理等额外必修课请按培养方案核对。'}
+                    </p>
+                  </div>
+                )}
                 <p className="settings-note">
-                  身份与一级学科用于两个学期。共享课程按所选学科对应的课程属性和培养层次核算，需标记为学位课才计入结构。
+                  统一按《课程学习及选课须知2026》第 10、23
+                  页核对，课程总目标可在已选方案中调整。身份和学科两学期共用。共享课程按所选学科的属性和培养层次核算。这里只统计课程学习学分，开题、中期考核等必修环节另计，具体要求以培养单位为准。
                 </p>
               </section>
 
@@ -1143,7 +1164,7 @@ function Planner({
                 <p className="english-intro">
                   {studentType === '未选择'
                     ? '请先在上方选择研究生身份，系统会显示对应的英语课程路径。'
-                    : '博士英语免修计 2 分，硕士英语 MOOC（慕课）计 3 分。按选择学期入账，两学期重复选择时优先计入秋季，同类线下课不再叠加。线下课需在目录中加入。'}
+                    : '硕士英语免修或 MOOC（慕课）均计 3 分，博士英语免修计 2 分。每个层次每学年只计一次，两学期都选时优先计入秋季。对应线下课不重复计分。英语 B 须同学期选齐读写和听说两类。硕博连读取得博士资格后认定博士英语。'}
                 </p>
                 <div className="english-options">
                   {englishOptions.map((item) => (
@@ -1166,8 +1187,10 @@ function Planner({
                           >
                             {mode === 'MOOC'
                               ? 'MOOC（慕课）+3 分'
-                              : mode === '免修' && item.key === 'doctoral'
-                                ? '免修 +2 分'
+                              : mode === '免修'
+                                ? item.key === 'doctoral'
+                                  ? '免修 +2 分'
+                                  : '免修 +3 分'
                                 : mode === '未选择'
                                   ? '撤销选择'
                                   : mode}
@@ -1176,8 +1199,9 @@ function Planner({
                       </div>
                       {year[item.key] && (
                         <p className="shared-label">
-                          {terms[year[item.key]!].label}已计入{' '}
-                          {item.key === 'doctoral' ? 2 : 3} 分
+                          {terms[year[item.key]!].label}已按
+                          {item.key === 'doctoral' ? '免修' : year.mastersMode}
+                          计入 {item.key === 'doctoral' ? 2 : 3} 分
                         </p>
                       )}
                       {englishPlan[item.key] === '线下课' && (
@@ -1224,30 +1248,42 @@ function Planner({
                       硕博通用/博士通用课程。
                     </p>
                     <p className="rule-warning">
-                      集中教学研究生不能跨雁栖湖校区和城区校区选课；研讨课、实验课、实践课和两类讲座只能作为非学位课修读。
+                      请核对跨校区选课限制。研讨课、实验课、实践课仅计入专业选修。
                     </p>
                   </details>
                   <details>
-                    <summary>公共必修课</summary>
+                    <summary>公共学位课</summary>
                     <p>
-                      公共必修课按培养方案核对。常见课程包括新时代中国特色社会主义理论与实践（2
-                      学分）、自然辩证法概论（1
-                      学分）、学术道德与学术写作规范（1
-                      学分）、中国马克思主义与当代（2
-                      学分），以及按身份适用的硕士英语或博士英语。
+                      硕士按 7 分核对，包括新时代中国特色社会主义理论与实践 2
+                      分、自然辩证法概论 1 分、学术道德与学术写作规范 1
+                      分和硕士学位英语 3 分。通论、分论各 0.5
+                      分，同一部分不重复计分。
                     </p>
                     <p>
-                      学术道德与学术写作规范通常需要在同一学年内完成；硕士英语、博士英语的免修、慕课、线下课和考试要求以外语系及教务通知为准。
+                      直博和硕博连读另需中国马克思主义与当代 2 分、博士学位英语
+                      2 分，共 11 分。普博核对这两项及学术道德与学术写作规范 1
+                      分，共 5 分。英语免修、慕课及对应线下课不重复计分。
                     </p>
                     <p className="rule-warning">
                       公共必修课中的分班课名额有限，请按身份和培养方案选择正确课程，不要仅凭课程名称判断是否计入学位要求。
                     </p>
                   </details>
                   <details>
+                    <summary>讲座学分与学期下限</summary>
+                    <p>
+                      人文系列讲座和科学前沿讲座按学年分别累计，满 20 学时各计 1
+                      分。两类讲座均不计入秋、春各 10 分的参考下限。
+                    </p>
+                    <p>
+                      课表中的科学前沿讲座待认定。认定后可手动添加 1
+                      分课程，属性选「科学前沿讲座（已认定）」或「人文系列讲座」，分别计入专业选修或公选。
+                    </p>
+                  </details>
+                  <details>
                     <summary>公共选修课</summary>
                     <p>
-                      硕士生、硕博连读生和直博生秋季、春季每学期至少修读 2
-                      学分公共选修课；夏季学期可作为补充，课程名额通常有限。
+                      硕士、直博及硕博连读通常按秋春合计 2
+                      学分核对公共选修课。普博未设公选最低要求。公共选修计入课程总学分，不计入公共学位课。
                     </p>
                     <p>
                       课程编号第 14 位为 X
@@ -1277,7 +1313,7 @@ function Planner({
                 <div>
                   <h2>{config.label} · 选课方案</h2>
                   <p className="guide">
-                    学位课学分与结构按秋春合并核算。下方课程清单、时间冲突及公选进度属于当前学期。
+                    秋春合并核对公共学位课、专业学位课和公共选修课。下方已选课程和时间冲突按当前学期显示。
                   </p>
                 </div>
                 {backupActions}
@@ -1290,7 +1326,7 @@ function Planner({
               )}
               <AnnualPlan
                 year={year}
-                target={target}
+                target={target ?? String(year.defaultTarget)}
                 average={average}
                 setTarget={(v) => {
                   setTarget(v);
@@ -1301,9 +1337,14 @@ function Planner({
                   setPlanDirty(true);
                 }}
                 discipline={selectedDiscipline}
-                regular={isRegularDoctor}
                 showTermTarget={showTermTarget}
                 openSettings={() => jump('settings')}
+                findCourse={(q) => {
+                  clearFilters();
+                  setSearch(q);
+                  setActiveType('公共学位课');
+                  jump('catalog');
+                }}
               />
               <section className="metrics wrap">
                 <Metric
@@ -1314,65 +1355,64 @@ function Planner({
                   good={showTermTarget ? termCredits >= 10 : null}
                 />
                 <Metric
-                  label="秋春学位课"
-                  value={degreeCredits.toFixed(1)}
-                  target={degreeTarget ? `/ ${degreeTarget} 分` : '待设置'}
+                  label="秋春专业学位课"
+                  value={professionalCredits.toFixed(1)}
+                  target={
+                    professionalTarget ? `/ ${professionalTarget} 分` : '待设置'
+                  }
                   tone="blue"
                   good={
-                    studentType === '未选择' || !selectedDiscipline
-                      ? null
-                      : degreeCreditDone
+                    professionalTarget
+                      ? professionalCredits >= professionalTarget
+                      : null
                   }
                 />
-                {isRegularDoctor ? (
+                {rules.regular ? (
                   <>
                     <Metric
-                      label="本学科硕博通用或博士课"
-                      value={String(doctoralCount)}
+                      label="本学科硕博通用 / 博士课"
+                      value={String(year.doctoralCount)}
                       target="/ 1 门"
                       tone="rose"
-                      good={degreeStructureDone}
+                      good={year.doctoralGap === 0}
                     />
                     <Metric
-                      label="已选课程"
-                      value={String(plan.length)}
-                      target="门"
+                      label="秋春公共学位课"
+                      value={year.publicCredits.toFixed(1)}
+                      target="/ 5 分"
                       tone="gold"
-                      good={plan.length > 0}
+                      good={year.publicGap === 0}
                     />
                   </>
                 ) : (
                   <>
+                    {' '}
                     <Metric
-                      label="秋春本学科核心课"
+                      label="本学科核心课"
                       value={String(coreCount)}
-                      target="/ 2 门"
+                      target={rules.core ? `/ ${rules.core} 门` : '待设置'}
                       tone="rose"
-                      good={
-                        studentType !== '未选择' &&
-                        Boolean(selectedDiscipline) &&
-                        coreCount >= 2
-                      }
+                      good={rules.core ? coreCount >= rules.core : null}
                     />
                     <Metric
-                      label="秋春本学科专业课"
+                      label="本学科专业课"
                       value={String(professionalCount)}
-                      target="/ 2 门"
+                      target={rules.group ? `/ ${rules.group} 门` : '待设置'}
                       tone="gold"
-                      good={
-                        studentType !== '未选择' &&
-                        Boolean(selectedDiscipline) &&
-                        professionalCount >= 2
-                      }
+                      good={rules.group ? year.groupGap === 0 : null}
                     />
                   </>
                 )}
                 <Metric
-                  label="本学期公共选修"
+                  label={
+                    rules.elective
+                      ? '秋春公共选修'
+                      : '秋春公共选修（无最低要求）'
+                  }
                   value={publicElectiveCredits.toFixed(1)}
-                  target={showTermTarget ? '/ 2 分' : '分'}
+                  target={rules.elective ? '/ 2 分' : '分'}
                   tone="lilac"
-                  good={showTermTarget ? publicElectiveCredits >= 2 : null}
+                  good={rules.elective ? publicElectiveCredits >= 2 : null}
                 />
               </section>
 
@@ -1418,7 +1458,8 @@ function Planner({
                   {year[term].english > 0 && (
                     <div className="hint-bar">
                       {year.doctoral === term && '博士英语免修 +2 分　'}
-                      {year.masters === term && '硕士英语 MOOC +3 分　'}
+                      {year.masters === term &&
+                        `硕士英语${year.mastersMode === '免修' ? '免修' : ' MOOC'} +3 分　`}
                       <button onClick={() => jump('settings')}>
                         调整英语设置 →
                       </button>
@@ -1467,7 +1508,8 @@ function Planner({
                               )}{' '}
                               · {shortExam(course.exam)}
                             </p>
-                            {eligiblePlan.includes(course) &&
+                            {(rules.two || rules.regular) &&
+                              eligiblePlan.includes(course) &&
                               isCoreOrProfessionalCourse(
                                 course,
                                 selectedDiscipline,
@@ -1480,8 +1522,8 @@ function Planner({
                                         course,
                                         selectedDiscipline,
                                       )
-                                      ? `${sharedMatch(course, selectedDiscipline) ? '共享一级学科' : '一级学科匹配'} · ${selectedDiscipline} · ${degreeCodes.has(course.id) ? '已计入学位课结构' : '未计入结构'}`
-                                      : '非本学科，标为学位课可计学分，不计结构'
+                                      ? `${sharedMatch(course, selectedDiscipline) ? '共享一级学科' : '一级学科匹配'} · ${selectedDiscipline} · ${degreeCodes.has(course.id) && (!rules.regular || /硕博通用|博士/.test(courseLevelForDiscipline(course, selectedDiscipline))) ? '已计入学位课结构' : '未计入结构'}`
+                                      : '非本学科，勾选后暂计学位学分，须审核，不计结构'
                                     : '尚未选择一级学科，暂无法核验'}
                                 </span>
                               )}
@@ -1497,29 +1539,47 @@ function Planner({
                             </p>
                           </div>
                           <div className="card-actions">
-                            <button
-                              className={
-                                eligiblePlan.includes(course) &&
-                                degreeCodes.has(course.id)
-                                  ? 'degree-toggle active'
-                                  : 'degree-toggle'
-                              }
-                              onClick={() => toggleDegree(course.id)}
-                              disabled={
-                                !eligiblePlan.includes(course) ||
-                                !isCoreOrProfessionalCourse(
+                            {year[term].publicByID.has(course.id) ? (
+                              <span className="degree-toggle active auto-degree">
+                                <BookOpenCheck size={14} />
+                                公共学位课 ·{' '}
+                                {year[term].publicByID.get(course.id)} 分
+                              </span>
+                            ) : year[term].autoRole.has(course.id) ? (
+                              <span className="degree-toggle active auto-degree">
+                                {year[term].autoRole.get(course.id)}
+                              </span>
+                            ) : !eligiblePlan.includes(course) ? (
+                              <span className="degree-toggle">未计分</span>
+                            ) : (
+                              <button
+                                className={
+                                  eligiblePlan.includes(course) &&
+                                  degreeCodes.has(course.id)
+                                    ? 'degree-toggle active'
+                                    : 'degree-toggle'
+                                }
+                                onClick={() => toggleDegree(course.id)}
+                                disabled={
+                                  !eligiblePlan.includes(course) ||
+                                  !isCoreOrProfessionalCourse(
+                                    course,
+                                    selectedDiscipline,
+                                  )
+                                }
+                                title="勾选为专业学位课，取消勾选计作专业选修"
+                              >
+                                <BookOpenCheck size={14} />
+                                {isCoreOrProfessionalCourse(
                                   course,
                                   selectedDiscipline,
                                 )
-                              }
-                              title="仅核心课或专业课可标为学位课"
-                            >
-                              <BookOpenCheck size={14} />
-                              {eligiblePlan.includes(course) &&
-                              degreeCodes.has(course.id)
-                                ? '学位课'
-                                : '非学位课'}
-                            </button>
+                                  ? degreeCodes.has(course.id)
+                                    ? '专业学位课'
+                                    : '专业选修'
+                                  : '非学位课'}
+                              </button>
+                            )}
                             <button
                               className="icon-button"
                               onClick={() => removeCourse(course.id)}
@@ -1551,7 +1611,8 @@ function Planner({
                       学位课请最终确认
                     </b>
                     <span>
-                      学位课标记只代表规划判断，是否计入培养方案仍需导师、培养单位和选课系统审核。
+                      公共学位课自动识别。 核心课和专业课可手动勾选。
+                      最终认定请以培养单位审核为准。
                     </span>
                   </div>
                 </div>
@@ -1570,53 +1631,36 @@ function Planner({
                     done={showTermTarget && termCredits >= 10}
                     note={
                       isRegularDoctor
-                        ? '普博不计硕士层次课程，科学前沿讲座暂不计入'
-                        : '含已认定的英语学分，科学前沿讲座暂不计入'
+                        ? '普博不计硕士层次课程，两类讲座均不计学期下限'
+                        : '含英语认定，学期下限不含人文系列和科学前沿讲座'
                     }
                   />
                   <Requirement
                     label="秋春学位课"
                     current={degreeCreditCurrent}
                     done={degreeCreditDone}
-                    note="统计已标记的学科核心课、专业核心课和专业课，结构按一级学科核验"
+                    note={`公共 ${year.publicCredits} 分，专业 ${professionalCredits} 分，两类需分别满足`}
                   />
                   <Requirement
                     label={
-                      isRegularDoctor ? '普博学位课结构' : '2+2 学位课结构'
+                      rules.two
+                        ? '2＋2 学位课结构'
+                        : rules.regular
+                          ? '普博学位课结构'
+                          : '课程结构'
                     }
                     current={degreeStructureCurrent}
                     done={degreeStructureDone}
-                    note={
-                      isRegularDoctor
-                        ? '至少1门本一级学科硕博通用或博士专属核心课/专业课'
-                        : '本一级学科至少2门核心课+2门专业课'
-                    }
+                    note={rules.note}
                   />
-                  <Requirement
-                    label="本学期公共选修"
-                    current={`${publicElectiveCredits.toFixed(1)}${showTermTarget ? ' / 2' : ''} 分`}
-                    done={showTermTarget && publicElectiveCredits >= 2}
-                    note="公共选修学分可按个人培养方案分学期安排"
-                  />
-                  <div className="public-requirement">
-                    <p>公共必修核对</p>
-                    <span className="requirement-line">
-                      <CheckCircle2 size={15} />
-                      政治类公共必修：按培养方案核对
-                    </span>
-                    <span className="requirement-line">
-                      <CheckCircle2 size={15} />
-                      英语类课程：按学位类型和免修情况核对
-                    </span>
-                    <span className="requirement-line">
-                      <CheckCircle2 size={15} />
-                      学术道德与学术写作规范：按院系要求核对
-                    </span>
-                    <span className="requirement-line pending">
-                      <AlertTriangle size={15} />
-                      本面板为规划辅助，不替代官方培养方案
-                    </span>
-                  </div>
+                  {rules.elective > 0 && (
+                    <Requirement
+                      label="秋春公共选修"
+                      current={`${publicElectiveCredits.toFixed(1)} / 2 分`}
+                      done={publicElectiveCredits >= 2}
+                      note={`秋季 ${year.fall2026.elective} 分，春季 ${year.spring2027.elective} 分，不计入学位课`}
+                    />
+                  )}
                   <div className="next-term">
                     <b>学分目标参考</b>
                     {showTermTarget ? (
@@ -1627,11 +1671,7 @@ function Planner({
                         </span>
                       </>
                     ) : (
-                      <span>
-                        {isRegularDoctor
-                          ? '普博按培养方案核对博士毕业学分，不套用每学期 10 分目标。'
-                          : '请先选择研究生身份。'}
-                      </span>
+                      <span>请先选择研究生身份。</span>
                     )}
                   </div>
                 </aside>
@@ -2228,6 +2268,9 @@ function Planner({
                               ·{' '}
                               {disciplineValues(course).join(' / ') || '公共课'}
                             </small>
+                            {publicSubjects(course).length > 0 && (
+                              <small className="shared-label">公共学位课</small>
+                            )}
                             {sharedMatch(course, selectedDiscipline) && (
                               <small className="shared-label">
                                 共享一级学科 · {selectedDiscipline}
@@ -2367,7 +2410,7 @@ function Requirement({
         {label}
       </b>
       <span>
-        {current}；{note}。
+        {current}。{note}。
       </span>
     </div>
   );

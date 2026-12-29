@@ -288,7 +288,7 @@ export function PersonalCourses({
                     name="discipline"
                     list="personal-disciplines"
                     defaultValue={current?.所属一级学科}
-                    placeholder="用于核对 2+2"
+                    placeholder="用于核对学科"
                   />
                 </label>
                 <datalist id="personal-disciplines">

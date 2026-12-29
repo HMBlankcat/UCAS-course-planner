@@ -1,3 +1,8 @@
+import {
+  publicLedger,
+  publicSubjects,
+  pairedSubjects,
+} from './public-degree.ts';
 import rules from './degree-rules.json' with { type: 'json' };
 import {
   type Course,
@@ -12,7 +17,11 @@ export type EnglishPlan = { doctoral: EnglishMode; masters: EnglishMode };
 export type StudentType =
   | '未选择'
   | '硕士研究生'
+  | '工程硕士'
+  | '其他专业学位硕士'
+  | '工程硕博连读/直博生'
   | '直博研究生'
+  | '硕博连读研究生'
   | '普通招考博士研究生';
 
 export const PRIMARY_DISCIPLINE_BY_CODE: Record<string, string> = {
@@ -66,9 +75,11 @@ export const PRIMARY_DISCIPLINE_BY_CODE: Record<string, string> = {
   '0835': '软件工程',
   '0839': '网络空间安全',
   '0854': '电子信息',
+  '0855': '机械',
   '0856': '材料与化工',
   '0857': '资源与环境',
   '0858': '能源动力',
+  '0859': '土木水利',
   '0860': '生物与医药',
   '0901': '作物学',
   '0902': '园艺学',
@@ -186,8 +197,16 @@ function sharedEntries(c: Course): SharedRule[] {
 }
 function own(c: Course) {
   const direct = splitDisciplineValues([c['所属一级学科']]);
-  if (direct.length) return direct;
   const code = codeDisciplineValues(c);
+  if (
+    code.length &&
+    /^08(5[4-9]|60)/.test(c.code.slice(6, 10)) &&
+    c.discipline &&
+    c.discipline !== code[0]
+  ) {
+    return [...direct, code[0], code[0] + '-' + c.discipline];
+  }
+  if (direct.length) return direct;
   return code.length ? code : splitDisciplineValues([c.discipline]);
 }
 export function primaryDisciplineValues(c: Course) {
@@ -250,40 +269,78 @@ export const emptyTerm: TermPlan = {
 };
 const order: Term[] = ['fall2026', 'spring2027'];
 
+export function requirements(student: StudentType) {
+  const regular = student === '普通招考博士研究生';
+  const engineering =
+    student === '工程硕士' || student === '工程硕博连读/直博生';
+  const combined =
+    student === '硕博连读研究生' ||
+    student === '直博研究生' ||
+    student === '工程硕博连读/直博生';
+  const two = student !== '未选择' && !regular;
+  const master = two && !combined;
+  return {
+    regular,
+    combined,
+    engineering,
+    two,
+    total: regular ? 9 : master ? 30 : 38,
+    professional: regular ? 4 : combined ? 16 : master ? 12 : 0,
+    elective: master || combined ? 2 : 0,
+    ethics: engineering ? 1 : 0,
+    specialty: student === '工程硕士' ? 2 : 0,
+    core: two ? 2 : 0,
+    group: two ? 2 : 0,
+    note: two
+      ? '本学科或专业领域至少 2 门核心课和 2 门专业课，专业核心课归入核心课'
+      : regular
+        ? '至少 1 门本学科或专业领域的硕博通用或博士层次核心课、专业课'
+        : '请先选择研究生身份',
+  };
+}
+
 export function planYear(
   plans: Record<Term, TermPlan>,
   student: StudentType,
   discipline: string,
 ) {
-  const regular = student === '普通招考博士研究生';
+  const rules = requirements(student);
+  const { regular, combined, two, professional: professionalTarget } = rules;
+  const ledger = publicLedger(student, regular || combined);
   const doctoral =
-    regular || student === '直博研究生'
+    regular || combined
       ? order.find((t) => plans[t].englishPlan.doctoral === '免修')
       : undefined;
   const masters =
-    student !== '未选择'
-      ? order.find((t) => plans[t].englishPlan.masters === 'MOOC')
+    !regular && student !== '未选择'
+      ? order.find((t) =>
+          ['免修', 'MOOC'].includes(plans[t].englishPlan.masters),
+        )
       : undefined;
-  const degreeTarget = regular
-    ? 4
-    : student === '硕士研究生'
-      ? 12
-      : student === '直博研究生'
-        ? 16
-        : 0;
+  const pairs = pairedSubjects(plans, regular, !!doctoral);
   const seen = new Set<string>();
+  let ethicsCredits = 0;
+  let humanitiesCredits = 0;
+  let scienceCredits = 0;
   const degree: Course[] = [];
   function summarize(term: Term) {
     const info = plans[term];
     const excluded = new Map<string, string>();
+    const publicByID = new Map<string, number>();
+    const autoRole = new Map<string, string>();
+    let specialty = 0;
+    let lectures = 0;
+    if (doctoral === term) ledger.apply(['doctoral'], 2, term, '免修');
+    if (masters === term)
+      ledger.apply(['masters'], 3, term, info.englishPlan.masters);
     const eligible = info.plan.filter((c) => {
       const type = courseTypeForDiscipline(c, discipline);
       const level = courseLevelForDiscipline(c, discipline);
+      const subjects = publicSubjects(c);
       let reason = '';
       if (
-        type === '公共必修课' &&
-        ((masters && /^英语A/i.test(c.name)) ||
-          (doctoral && /^英语B/i.test(c.name)))
+        (masters && subjects.includes('masters')) ||
+        (doctoral && subjects.includes('doctoral'))
       )
         reason = '已按英语免修或慕课计分，线下课不重复计入';
       else if (!countsForCredits(type, level, regular))
@@ -293,28 +350,86 @@ export function planYear(
             : '硕士层次课程不计入普博毕业学分';
       else if (seen.has(c.code))
         reason = '秋季已有相同课程编码，学年内只计算一次';
+      const ethics =
+        /^工程伦理(?:$|[(（]慕课[)）])/.test(c.name.trim()) &&
+        c.credit === 1 &&
+        ['其他', '公共必修课', '公共必修非学位课'].includes(type);
+      const science = type === '科学前沿讲座（已认定）';
+      if (!reason && science && (scienceCredits || c.credit !== 1))
+        reason = '科学前沿讲座满 20 学时后按学年计 1 分';
+      const humanities =
+        type === '人文系列讲座' ||
+        (type === '公共选修课' && c.name.startsWith('人文系列讲座'));
+      if (!reason && ethics && ethicsCredits) reason = '工程伦理已计满 1 分';
+      if (!reason && humanities && (humanitiesCredits || c.credit !== 1))
+        reason = '人文系列讲座满 20 学时后按学年计 1 分';
+      if (!reason && subjects.length && student !== '未选择') {
+        if (!ledger.applies(subjects))
+          reason = '该公共课不计入当前身份的毕业学分';
+        else reason = pairs.reason(c, term) || '';
+      }
+      if (!reason && subjects.length) {
+        const value = ledger.apply(subjects, c.credit, term, '选课');
+        if (value !== undefined) {
+          if (value > 0) publicByID.set(c.id, value);
+          else reason = '本项公共学位课已计满或没有可计学分，不重复计入';
+        }
+      }
       if (reason) {
         excluded.set(c.id, reason);
         return false;
       }
       seen.add(c.code);
-      if (
-        info.degreeCodes.has(c.id) &&
-        isCoreOrProfessionalCourse(c, discipline)
-      )
-        degree.push(c);
+      if (!publicByID.has(c.id)) {
+        const marked = info.degreeCodes.has(c.id);
+        if (ethics) {
+          ethicsCredits = 1;
+          autoRole.set(c.id, '工程伦理 · 非学位课');
+        } else if (science) {
+          lectures += c.credit;
+          specialty += c.credit;
+          scienceCredits += c.credit;
+          autoRole.set(c.id, '专业选修 · 不计学期下限');
+        } else if (humanities) {
+          lectures += c.credit;
+          humanitiesCredits += c.credit;
+          autoRole.set(c.id, '公选 · 不计学期下限');
+        } else if (marked && isCoreOrProfessionalCourse(c, discipline)) {
+          degree.push(c);
+        } else if (
+          ['专业选修课', '研讨课', '实践课', '实验课'].includes(type) ||
+          isCoreOrProfessionalCourse(c, discipline)
+        ) {
+          specialty += c.credit;
+          if (!isCoreOrProfessionalCourse(c, discipline))
+            autoRole.set(c.id, '专业选修');
+        }
+      }
       return true;
     });
-    const courses = eligible.reduce((n, c) => n + c.credit, 0);
+    const courses = eligible.reduce(
+      (n, c) => n + (publicByID.get(c.id) ?? c.credit),
+      0,
+    );
     const english = (doctoral === term ? 2 : 0) + (masters === term ? 3 : 0);
     const elective = eligible.reduce(
-      (n, c) => n + (c.type === '公共选修课' ? c.credit : 0),
+      (n, c) =>
+        n +
+        (['公共选修课', '人文系列讲座'].includes(
+          courseTypeForDiscipline(c, discipline),
+        ) && !publicByID.has(c.id)
+          ? c.credit
+          : 0),
       0,
     );
     return {
       courses,
+      publicByID,
+      autoRole,
+      specialty,
       english,
       total: courses + english,
+      termCredits: courses + english - lectures,
       eligible,
       excluded,
       elective,
@@ -327,27 +442,61 @@ export function planYear(
   const professionalCount = matched.filter((c) =>
     isProfessionalCourse(c, discipline),
   ).length;
+  const coreGap = Math.max(0, rules.core - coreCount);
+  const groupGap = Math.max(0, rules.group - professionalCount);
   const doctoralCount = matched.filter((c) =>
     /硕博通用|博士/.test(courseLevelForDiscipline(c, discipline)),
   ).length;
-  const degreeCredits = degree.reduce((n, c) => n + c.credit, 0);
+  const doctoralGap = Number(regular && doctoralCount === 0);
+  const structureGap = coreGap + groupGap + doctoralGap;
+  const ethicsGap = Math.max(0, rules.ethics - ethicsCredits);
+  const specialtyCredits = fall2026.specialty + spring2027.specialty;
+  const specialtyGap = Math.max(0, rules.specialty - specialtyCredits);
+  const structureText =
+    (two || regular) && !discipline
+      ? '请选择一级学科或专业领域'
+      : regular
+        ? `本学科硕博通用或博士层次核心课、专业课 ${doctoralCount}/1 门`
+        : two
+          ? `本学科核心课 ${coreCount}/2 门 · 专业课 ${professionalCount}/2 门`
+          : '请先选择身份';
+  const structureDone =
+    student !== '未选择' && !!discipline && structureGap === 0;
+  const professionalCredits = degree.reduce((n, c) => n + c.credit, 0);
+  const required = ledger.summary(pairs);
+  const degreeCredits = required.publicCredits + professionalCredits;
+  const degreeTarget = required.publicTarget + professionalTarget;
+  const electiveCredits = fall2026.elective + spring2027.elective;
+  const electiveTarget = rules.elective;
   return {
     fall2026,
     spring2027,
     doctoral,
     masters,
+    mastersMode: masters ? plans[masters].englishPlan.masters : undefined,
     total: fall2026.total + spring2027.total,
+    ...required,
+    professionalCredits,
+    professionalTarget,
     degreeCredits,
     degreeTarget,
+    electiveCredits,
+    electiveTarget,
+    defaultTarget: rules.total,
+    rules,
+    structureText,
+    structureDone,
     coreCount,
     professionalCount,
+    coreGap,
+    groupGap,
+    structureGap,
     doctoralCount,
-    structureGap:
-      !discipline || !degreeTarget
-        ? 0
-        : regular
-          ? Math.max(0, 1 - doctoralCount)
-          : Math.max(0, 2 - coreCount) + Math.max(0, 2 - professionalCount),
+    doctoralGap,
+    ethicsCredits,
+    ethicsGap,
+    specialtyCredits,
+    specialtyGap,
   };
 }
 
@@ -357,14 +506,36 @@ export function estimateLoad(
   average: number,
 ) {
   const gap = Math.max(0, target - year.total);
-  const degreeGap = Math.max(0, year.degreeTarget - year.degreeCredits);
+  const professionalGap = Math.max(
+    0,
+    year.professionalTarget - year.professionalCredits,
+  );
+  const degreeGap = year.publicGap + professionalGap;
+  const electiveGap = Math.max(0, year.electiveTarget - year.electiveCredits);
   const byTotal = Math.ceil(gap / average);
-  const byDegree = Math.ceil(degreeGap / average);
+  const byProfessional = Math.max(
+    Math.ceil(professionalGap / average),
+    year.structureGap,
+  );
+  const byElective = Math.ceil(electiveGap / average);
+  const bySpecialty = Math.ceil(year.specialtyGap / average);
+  // Reserve the fixed subjects first. Public credits cannot fill professional gaps.
+  const variable = Math.ceil(
+    Math.max(0, gap - year.publicGap - year.ethicsGap) / average,
+  );
+  const count =
+    year.publicMissing +
+    year.ethicsGap +
+    Math.max(variable, byProfessional + byElective + bySpecialty);
   return {
     gap,
     degreeGap,
+    professionalGap,
+    electiveGap,
     byTotal,
-    byDegree,
-    count: Math.max(byTotal, byDegree, year.structureGap),
+    byProfessional,
+    byElective,
+    bySpecialty,
+    count,
   };
 }
